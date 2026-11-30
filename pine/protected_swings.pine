@@ -196,48 +196,77 @@ update_active_ifvgs(array<IfvgZone> arr) =>
                     z.active := false
 
 // ==========================================
-// HELPER: HARTE SWING-POINT-REGEL #1 (LINKS & RECHTS) + ZUSÄTZLICHER LINKS-FILTER
+// HELPER: HARTE SWING-POINT-REGEL #1 (LINKS & RECHTS, INKL. EQUAL HIGHS/LOWS)
 // ==========================================
 // HARTE REGEL #1 (UNVERLETZBAR):
-// Protected High: high[k] > high[k-1] UND high[k] > high[k+1]
-// Protected Low:  low[k]  < low[k-1]  UND low[k]  < low[k+1]
+// Protected High: kein höheres Hoch links/rechts, und links sowie rechts vom Plateau muss Preis fallen.
+// Protected Low:  kein tieferes Tief links/rechts, und links sowie rechts vom Plateau muss Preis steigen.
+// Benachbarte Equal Highs/Lows (Double Top / Double Bottom) sind damit gültige Swing-Points.
 // Bei Überschreitung des History-Puffers (MAX_HIST_BARS) verhält sich der Filter fail-closed.
 is_valid_swing_high(int target_bar, float target_high, int left_bars) =>
     bool ok = false
     int offset = bar_index - target_bar
     if offset >= 1 and offset + 1 <= bar_index and offset + 1 <= MAX_HIST_BARS
-        if target_high > high[offset + 1] and target_high > high[offset - 1]
-            ok := true
-            if left_bars > 1
-                for i = 2 to left_bars
-                    int idx = offset + i
-                    if idx > MAX_HIST_BARS
-                        ok := false
-                        break
-                    if idx > bar_index
-                        break
-                    if high[idx] > target_high
-                        ok := false
-                        break
+        bool right_ok = false
+        for r = offset - 1 to 0
+            if high[r] > target_high
+                right_ok := false
+                break
+            if high[r] < target_high
+                right_ok := true
+                break
+
+        bool left_ok = false
+        if right_ok
+            bool left_broken = false
+            bool left_lower  = false
+            int  i           = 1
+            while (i <= left_bars or not left_lower) and (offset + i <= bar_index)
+                int idx = offset + i
+                if idx > MAX_HIST_BARS
+                    left_broken := true
+                    break
+                if high[idx] > target_high
+                    left_broken := true
+                    break
+                if high[idx] < target_high
+                    left_lower := true
+                i += 1
+            left_ok := not left_broken and left_lower
+        ok := right_ok and left_ok
     ok
 
 is_valid_swing_low(int target_bar, float target_low, int left_bars) =>
     bool ok = false
     int offset = bar_index - target_bar
     if offset >= 1 and offset + 1 <= bar_index and offset + 1 <= MAX_HIST_BARS
-        if target_low < low[offset + 1] and target_low < low[offset - 1]
-            ok := true
-            if left_bars > 1
-                for i = 2 to left_bars
-                    int idx = offset + i
-                    if idx > MAX_HIST_BARS
-                        ok := false
-                        break
-                    if idx > bar_index
-                        break
-                    if low[idx] < target_low
-                        ok := false
-                        break
+        bool right_ok = false
+        for r = offset - 1 to 0
+            if low[r] < target_low
+                right_ok := false
+                break
+            if low[r] > target_low
+                right_ok := true
+                break
+
+        bool left_ok = false
+        if right_ok
+            bool left_broken = false
+            bool left_higher = false
+            int  i           = 1
+            while (i <= left_bars or not left_higher) and (offset + i <= bar_index)
+                int idx = offset + i
+                if idx > MAX_HIST_BARS
+                    left_broken := true
+                    break
+                if low[idx] < target_low
+                    left_broken := true
+                    break
+                if low[idx] > target_low
+                    left_higher := true
+                i += 1
+            left_ok := not left_broken and left_higher
+        ok := right_ok and left_ok
     ok
 
 // ==========================================
@@ -416,7 +445,7 @@ if barstate.isconfirmed
         bull_run_active := false
         if bull_run_high_bar == bar_index
             // Extrem liegt auf der Bruchkerze selbst -> 1 Kerze auf Rechts-Bestätigung warten
-            if bar_index >= 1 and bull_run_high > high[1]
+            if bar_index >= 1 and bull_run_high >= high[1]
                 wait_bear_cisd := PendingCisd.new(false, bull_run_bar, bull_run_open, bar_index, bull_run_high_bar, bull_run_high, close, pend_bear_start, pend_bear_top, pend_bear_bot)
         else if is_valid_swing_high(bull_run_high_bar, bull_run_high, swing_left)
             bearish_cisd_triggered := true
@@ -446,7 +475,7 @@ if barstate.isconfirmed
         bear_run_active := false
         if bear_run_low_bar == bar_index
             // Extrem liegt auf der Bruchkerze selbst -> 1 Kerze auf Rechts-Bestätigung warten
-            if bar_index >= 1 and bear_run_low < low[1]
+            if bar_index >= 1 and bear_run_low <= low[1]
                 wait_bull_cisd := PendingCisd.new(true, bear_run_bar, bear_run_open, bar_index, bear_run_low_bar, bear_run_low, close, pend_bull_start, pend_bull_top, pend_bull_bot)
         else if is_valid_swing_low(bear_run_low_bar, bear_run_low, swing_left)
             bullish_cisd_triggered := true
@@ -517,6 +546,9 @@ if barstate.isconfirmed
         int   p_start    = na
         float p_top      = na
         float p_bot      = na
+        int   w_start    = na
+        float w_top      = na
+        float w_bot      = na
         for i = bear_cands_sz - 1 to 0
             FvgCand c = array.get(bear_fvg_cands, i)
             if bar_index - c.start_bar > MAX_HIST_BARS
@@ -526,6 +558,10 @@ if barstate.isconfirmed
                     best_start := c.start_bar
                     best_top   := c.top
                     best_bot   := c.bottom
+                else if not na(wait_bull_cisd) and na(wait_bull_cisd.ifvg_start) and (na(w_top) or c.top < w_top)
+                    w_start := c.start_bar
+                    w_top   := c.top
+                    w_bot   := c.bottom
                 else if bear_run_active and na(pend_bull_start) and (na(p_top) or c.top < p_top)
                     p_start := c.start_bar
                     p_top   := c.top
@@ -537,6 +573,10 @@ if barstate.isconfirmed
                 bullish_ifvg_triggered := true
                 create_ifvg(best_start, best_top, best_bot, true)
                 alert(str.format("{0} {1}: 1st Bullish iFVG (CISD) @ {2} | Zone: {3} - {4}", syminfo.ticker, timeframe.period, str.tostring(close, format.mintick), str.tostring(best_bot, format.mintick), str.tostring(best_top, format.mintick)), alert.freq_once_per_bar_close)
+        else if not na(w_top) and not na(wait_bull_cisd)
+            wait_bull_cisd.ifvg_start := w_start
+            wait_bull_cisd.ifvg_top   := w_top
+            wait_bull_cisd.ifvg_bot   := w_bot
         else if not na(p_top)
             pend_bull_start := p_start
             pend_bull_top   := p_top
@@ -552,6 +592,9 @@ if barstate.isconfirmed
         int   p_start    = na
         float p_top      = na
         float p_bot      = na
+        int   w_start    = na
+        float w_top      = na
+        float w_bot      = na
         for i = bull_cands_sz - 1 to 0
             FvgCand c = array.get(bull_fvg_cands, i)
             if bar_index - c.start_bar > MAX_HIST_BARS
@@ -561,6 +604,10 @@ if barstate.isconfirmed
                     best_start := c.start_bar
                     best_top   := c.top
                     best_bot   := c.bottom
+                else if not na(wait_bear_cisd) and na(wait_bear_cisd.ifvg_start) and (na(w_bot) or c.bottom > w_bot)
+                    w_start := c.start_bar
+                    w_top   := c.top
+                    w_bot   := c.bottom
                 else if bull_run_active and na(pend_bear_start) and (na(p_bot) or c.bottom > p_bot)
                     p_start := c.start_bar
                     p_top   := c.top
@@ -572,6 +619,10 @@ if barstate.isconfirmed
                 bearish_ifvg_triggered := true
                 create_ifvg(best_start, best_top, best_bot, false)
                 alert(str.format("{0} {1}: 1st Bearish iFVG (CISD) @ {2} | Zone: {3} - {4}", syminfo.ticker, timeframe.period, str.tostring(close, format.mintick), str.tostring(best_bot, format.mintick), str.tostring(best_top, format.mintick)), alert.freq_once_per_bar_close)
+        else if not na(w_bot) and not na(wait_bear_cisd)
+            wait_bear_cisd.ifvg_start := w_start
+            wait_bear_cisd.ifvg_top   := w_top
+            wait_bear_cisd.ifvg_bot   := w_bot
         else if not na(p_bot)
             pend_bear_start := p_start
             pend_bear_top   := p_top
